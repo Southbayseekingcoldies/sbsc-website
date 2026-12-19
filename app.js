@@ -864,6 +864,46 @@ function uniqueSearchVariants(query) {
 }
 
 
+function venueCoordinate(value) {
+  if (value == null || String(value).trim() === "") return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function venueRankingTokens(value) {
+  return String(value || "").normalize("NFD").replace(/\p{M}/gu, "")
+    .toLowerCase().replace(/['’`]/g, "").replace(/&/g, " and ")
+    .match(/[\p{L}\p{N}]+/gu) || [];
+}
+
+function venueRankTier(query, venue) {
+  const q = venueRankingTokens(query).filter(word => !["in", "near"].includes(word));
+  const address = venueRankingTokens([venue.providerMeta, venue.address, venue.street, venue.city, venue.state, venue.country].filter(Boolean).join(" "));
+  const matches = (word, list, i) => list.some(t => t === word ||
+    (i === q.length - 1 && word.length >= 3 && t.startsWith(word)));
+  return Math.max(0, ...[venue.name, ...(venue.aliases || [])].map(name => {
+    const n = venueRankingTokens(name);
+    const inName = q.map((word, i) => matches(word, n, i));
+    const significantName = q.some((word, i) => inName[i] &&
+      !["the", "a", "an", "and", "of", "in", "at", "el", "la", "de"].includes(word));
+    if (significantName && q.every((word, i) => inName[i] || matches(word, address, i))) return 3;
+    return significantName ? 1 : 0;
+  }));
+}
+
+function rankVenueCandidates(query, candidates) {
+  const center = userPosition || { lat: 33.85, lng: -118.32 };
+  return candidates.map((venue, index) => {
+    const lat = venueCoordinate(venue.lat);
+    const lng = venueCoordinate(venue.lng);
+    const distance = Number.isFinite(venue.providerDistance) ? venue.providerDistance :
+      (isValidCoordinate(lat, lng) ? milesBetween(center.lat, center.lng, lat, lng) : Infinity);
+    return { venue, index, tier: venueRankTier(query, venue), distance };
+  }).sort((a, b) => b.tier - a.tier ||
+    (a.tier > 0 ? a.distance - b.distance : 0) ||
+    a.index - b.index).map(item => item.venue);
+}
+
 async function googleVenueSuggestions(query) {
   const params = new URLSearchParams({ q: query });
   if (userPosition) {
@@ -880,8 +920,15 @@ async function googleVenueSuggestions(query) {
     // Text Search results from our API already include coordinates. Preserve
     // them so selecting the venue does not need a second /api/place-details
     // round-trip just to lock the map point.
-    lat: Number.isFinite(Number(item.lat)) ? Number(item.lat) : undefined,
-    lng: Number.isFinite(Number(item.lng)) ? Number(item.lng) : undefined,
+    lat: venueCoordinate(item.lat),
+    lng: venueCoordinate(item.lng),
+    street: item.street || "",
+    address: item.address || "",
+    city: item.city || "",
+    state: item.state || "",
+    country: item.country || "",
+    distance: item.distanceFromUser && item.distanceMeters != null ? item.distanceMeters / 1609.344 : NaN,
+    providerDistance: item.distanceMeters != null ? item.distanceMeters / 1609.344 : NaN,
     googleSuggestion: true,
     matchScore: 110
   }));
@@ -892,14 +939,15 @@ async function googlePlaceDetails(placeId) {
   const response = await fetch(`/api/place-details?id=${encodeURIComponent(placeId)}`);
   if (!response.ok) return null;
   const place = await response.json();
-  const lat = Number(place.lat);
-  const lng = Number(place.lng);
+  const lat = venueCoordinate(place.lat);
+  const lng = venueCoordinate(place.lng);
   if (!isValidCoordinate(lat, lng)) return null;
   return {
     name: place.name,
     street: place.address,
     city: place.city,
-    state: place.state || "CA",
+    state: place.state || "",
+    country: place.country || "",
     lat, lng,
     googlePlaceId: place.placeId,
     providerMeta: place.formattedAddress || place.address || "Google Places",
@@ -912,8 +960,8 @@ function venueMeta(venue) {
   if (venue.matchHint) bits.push(`★ ${venue.matchHint}`);
   if (venue.providerMeta) bits.push(venue.providerMeta);
   if (Number.isFinite(venue.distance)) bits.push(`${venue.distance.toFixed(1)} mi`);
-  if (venue.street) bits.push(venue.street);
-  if (venue.city) bits.push(venue.city);
+  if (!venue.providerMeta && venue.street) bits.push(venue.street);
+  if (!venue.providerMeta && venue.city) bits.push(venue.city);
   return bits.join(" · ") || "Nearby";
 }
 
@@ -1029,19 +1077,21 @@ async function reverseVenue(lat, lng, fallback = {}) {
     return {
       address: street || fallback.street || data.display_name || fallback.address || "Location selected",
       city: localityFromAddress(address) || fallback.city || "",
-      state: stateAbbreviation(address.state || fallback.state || "CA")
+      state: address.state ? stateAbbreviation(address.state) : (fallback.state || ""),
+      country: address.country || fallback.country || ""
     };
   } catch (error) {
     return {
       address: fallback.street || fallback.address || "Location selected",
       city: fallback.city || "",
-      state: stateAbbreviation(fallback.state || "CA")
+      state: fallback.state || "",
+      country: fallback.country || ""
     };
   }
 }
 
 async function geocodeVenueAddress(venue) {
-  const parts = [venue.street, venue.city, venue.state, "USA"].filter(Boolean);
+  const parts = [venue.street, venue.city, venue.state, venue.country].filter(Boolean);
   if (!venue.street || !venue.city) return venue;
 
   try {
@@ -1049,7 +1099,6 @@ async function geocodeVenueAddress(venue) {
       format: "jsonv2",
       q: parts.join(", "),
       limit: "1",
-      countrycodes: "us",
       addressdetails: "1"
     });
     const response = await fetch(`https://nominatim.openstreetmap.org/search?${params.toString()}`);
@@ -1068,24 +1117,26 @@ async function geocodeVenueAddress(venue) {
 async function chooseVenue(venue) {
   // Lock the choice immediately so a slower autocomplete request cannot reopen
   // stale suggestions after the user has already picked the right venue.
-  venueSearchRequest += 1;
+  const selectionRequest = ++venueSearchRequest;
   clearTimeout(venueSearchTimer);
 
   let resolvedVenue = { ...venue };
 
-  if (resolvedVenue.googlePlaceId && !Number.isFinite(Number(resolvedVenue.lat))) {
-    const googleDetails = await googlePlaceDetails(resolvedVenue.googlePlaceId);
+  if (resolvedVenue.googlePlaceId && !isValidCoordinate(venueCoordinate(resolvedVenue.lat), venueCoordinate(resolvedVenue.lng))) {
+    const googleDetails = await googlePlaceDetails(resolvedVenue.googlePlaceId).catch(() => null);
+    if (selectionRequest !== venueSearchRequest) return;
     if (googleDetails) resolvedVenue = { ...resolvedVenue, ...googleDetails };
   }
 
-  const hasCoords = Number.isFinite(Number(resolvedVenue.lat)) && Number.isFinite(Number(resolvedVenue.lng));
+  const hasCoords = isValidCoordinate(venueCoordinate(resolvedVenue.lat), venueCoordinate(resolvedVenue.lng));
   if (!hasCoords && resolvedVenue.street && resolvedVenue.city) {
     resolvedVenue = await geocodeVenueAddress(resolvedVenue);
+    if (selectionRequest !== venueSearchRequest) return;
   }
 
   // If a curated venue still cannot be geocoded, use live GPS only when the
   // user is physically there; otherwise don't silently invent a map point.
-  const resolvedHasCoords = Number.isFinite(Number(resolvedVenue.lat)) && Number.isFinite(Number(resolvedVenue.lng));
+  const resolvedHasCoords = isValidCoordinate(venueCoordinate(resolvedVenue.lat), venueCoordinate(resolvedVenue.lng));
   if (!resolvedHasCoords) {
     if (userPosition && venue.useCurrentLocation) {
       resolvedVenue.lat = userPosition.lat;
@@ -1105,14 +1156,17 @@ async function chooseVenue(venue) {
   els.venueStatus.textContent = "Confirming venue address…";
   els.venueStatus.classList.remove("selected");
 
-  const details = await reverseVenue(resolvedVenue.lat, resolvedVenue.lng, resolvedVenue);
+  const details = resolvedVenue.googlePlaceId && resolvedVenue.city && resolvedVenue.address
+    ? { address: resolvedVenue.address, city: resolvedVenue.city, state: resolvedVenue.state || "", country: resolvedVenue.country || "" }
+    : await reverseVenue(resolvedVenue.lat, resolvedVenue.lng, resolvedVenue);
+  if (selectionRequest !== venueSearchRequest) return;
   selectedVenue = { ...resolvedVenue, ...details };
 
   els.venueSearch.value = selectedVenue.name;
   els.barName.value = selectedVenue.name;
   els.barAddress.value = selectedVenue.address;
   els.barCity.value = selectedVenue.city || "";
-  els.barState.value = selectedVenue.state || "CA";
+  els.barState.value = selectedVenue.state || "";
   if (els.googlePlaceId) els.googlePlaceId.value = selectedVenue.googlePlaceId || "";
   closeVenueResults();
   els.venueStatus.textContent = "";
@@ -1171,7 +1225,7 @@ async function searchVenueByName(term, requestId) {
   instantMatches.slice(0, 8).forEach((venue, index) => {
     if (index === 0 && venue.matchScore < 100) venue.matchHint = "Best match";
   });
-  if (instantMatches.length && requestId === venueSearchRequest && !selectedVenue) renderVenueResults(instantMatches.slice(0, 8));
+  if (instantMatches.length && requestId === venueSearchRequest && !selectedVenue) renderVenueResults(rankVenueCandidates(query, instantMatches).slice(0, 8));
 
   // V7: Google Places is the primary venue directory. If the server-side key
   // is configured, use Google's predictions and skip the unreliable free POI
@@ -1188,7 +1242,7 @@ async function searchVenueByName(term, requestId) {
         seenGoogle.add(key);
         combinedGoogle.push(v);
       });
-      renderVenueResults(combinedGoogle.slice(0, 9));
+      renderVenueResults(rankVenueCandidates(query, combinedGoogle).slice(0, 10));
       return;
     }
   } catch (googleError) {
@@ -1202,16 +1256,13 @@ async function searchVenueByName(term, requestId) {
 
     // Keep this deliberately small so we don't hammer the public geocoder.
     for (const variant of variants) {
-      const searches = userPosition
-        ? [variant]
-        : [`${variant}, United States`];
+      const searches = [variant];
 
       for (const q of searches) {
         const params = new URLSearchParams({
           format: "jsonv2",
           q,
           limit: "8",
-          countrycodes: "us",
           addressdetails: "1"
         });
 
@@ -1248,7 +1299,8 @@ async function searchVenueByName(term, requestId) {
             lng,
             street: [a.house_number, a.road].filter(Boolean).join(" "),
             city: localityFromAddress(a),
-            state: stateAbbreviation(a.state || "CA"),
+            state: a.state ? stateAbbreviation(a.state) : "",
+            country: a.country || "",
             distance,
             matchScore
           });
@@ -1293,7 +1345,7 @@ async function searchVenueByName(term, requestId) {
       if (index === 0 && venue.matchScore < 100) venue.matchHint = "Best match";
     });
 
-    const results = combined.slice(0, 8);
+    const results = rankVenueCandidates(query, combined).slice(0, 8);
 
     // Last resort: the submission form is intended to be used at the venue.
     // If map data cannot identify the business, let the user keep the typed
@@ -1348,6 +1400,12 @@ async function startVenueLookup() {
 
   navigator.geolocation.getCurrentPosition(async position => {
     userPosition = { lat: position.coords.latitude, lng: position.coords.longitude };
+    const typed = els.venueSearch.value.trim();
+    if (!selectedVenue && typed.length >= 2) {
+      const requestId = ++venueSearchRequest;
+      clearTimeout(venueSearchTimer);
+      searchVenueByName(typed, requestId);
+    }
     try {
       const venues = await fetchNearbyVenues(userPosition.lat, userPosition.lng);
       els.venueSearch.placeholder = "Search nearby bars & restaurants";
@@ -1594,14 +1652,15 @@ els.venueSearch.addEventListener("input", () => {
   }
 
   const localMatches = fuzzyVenueMatches(term, 8);
-  if (localMatches.length) renderVenueResults(localMatches);
+  if (localMatches.length) renderVenueResults(rankVenueCandidates(term, localMatches));
+  else closeVenueResults();
   venueSearchTimer = setTimeout(() => searchVenueByName(term, requestId), 280);
 });
 
 els.venueSearch.addEventListener("focus", () => {
   if (nearbyVenues.length && !selectedVenue) {
     const term = els.venueSearch.value.trim();
-    renderVenueResults(term ? fuzzyVenueMatches(term, 8) : nearbyVenues);
+    if (!term) renderVenueResults(nearbyVenues);
   }
 });
 
